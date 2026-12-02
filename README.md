@@ -1,2 +1,116 @@
-# motor-insurance-pricing-glm
-End-to-end motor insurance pricing pipeline: GLM frequency + severity models, rating plan, and interactive R Shiny dashboard on the French Motor TPL dataset
+# Motor insurance GLM pricing
+
+End-to-end frequency × severity pricing pipeline built on the French motor TPL dataset (freMTPL2), with an interactive R Shiny dashboard to explore every modelling decision.
+
+![Project overview](screenshots/01_overview.png)
+
+## Why I built this
+
+I'm a near-qualified actuary focused on general insurance pricing. Most of what I'd read about motor pricing was theoretical — this project is the opposite. I wanted to go all the way from raw policy records to a deployable rating plan, documenting every decision and being honest about where the model falls short.
+
+I restricted the public freMTPL2 dataset to **Île-de-France (69,789 policies, 8.6% overall claim frequency)** to keep exposure consistent on a laptop-scale dataset.
+
+## Approach
+
+**Two-stage GLM**, because a rating plan needs separate frequency and severity relativities that an underwriter can read.
+
+- **Frequency** — Poisson GLM, log link, offset = log(Exposure). 7 main-effect features after EDA, 17 parameters total.
+- **Severity** — Gamma GLM, log link, weighted by ClaimNb. Fit on the 1,919 training policies with ≥ 1 claim.
+- **Pure premium** = predicted frequency × predicted severity per policy-year.
+- **Rating plan** = baseline × product of applicable relativities × exposure.
+
+I also fit a Tweedie (power = 1.5) as a benchmark. Two-stage won on interpretability where Tweedie matched on raw predictive accuracy.
+
+## Key findings
+
+The dashboard walks through every one of these decisions. The ones worth calling out:
+
+**I dropped the interaction I expected to work.** DrivAgeBand × BonusMalus showed the strongest non-parallel pattern in Step 2's heatmap and was the natural interaction to try. I added it, train AIC fell by 3.6, but test deviance went UP by 1.5 (3199.6 → 3201.1). A Chi-squared on 6 df needs ~12.6 for significance; we got nothing. The "signal" came from sparse corners (66+ with BM>120 is near-empty), not real generalisable structure. Dropped the interaction, kept the 17-parameter base model.
+
+**Area and Density are the same feature in different clothes.** Cramér's V = 0.73. Area is literally Density binned into A–F. I dropped Area and kept logDensity (more granular, continuous).
+
+**Inverse Gaussian failed empirically.** I compared Gamma vs Inverse Gaussian vs Lognormal for severity. IG's dispersion came out as 10⁵³ and test MAE as 10¹⁵² — a classic convergence failure. The data's variance scales as mean², not mean³. Gamma it was.
+
+**Pure premium calibration is noisier than frequency calibration.** Per-decile A/E ratios on test range from 0.57 to 1.90. Each decile has only ~47 actual claims, and severity's heavy tail (CV = 3.5) makes any decile mean volatile. Overall A/E stays near 1.0. For deployment I'd apply isotonic recalibration per decile and a bias-correction scalar — standard post-fit techniques in production pricing.
+
+**Gini landed around 0.28.** Solid for a traditional 7-feature motor PP model — industry benchmark is 0.25–0.35. Going higher would need telematics or detailed claim-history features.
+
+## Dashboard tour
+
+The dashboard is the project. It's split into five sections — Setup, EDA, Frequency, Severity & PP, and Final — each with multiple views.
+
+### EDA — Univariate and Bivariate
+
+![Univariate EDA](screenshots/02_univariate_eda.png)
+
+For every feature, a histogram and summary stats alongside a mentor-box interpretation that explains the shape AND the resulting modelling decision (band it, log-transform it, keep continuous, etc.).
+
+![Cramér's V heatmap](screenshots/03_bivariate_cramers.png)
+
+Multicollinearity check between categoricals and banded numerics. The dark cell at Area × DensityBand (0.73) is the one I acted on.
+
+### Final frequency model
+
+![Model evolution](screenshots/04_final_frequency_model.png)
+
+Base model vs Final model (with interaction) on train AIC, train deviance, **test deviance**, Pearson dispersion, and % deviance explained. This is the view where the honest test-deviance finding is visible — training looked better, test said otherwise.
+
+### Severity
+
+![Family comparison](screenshots/05_severity_glm.png)
+
+Gamma vs Inverse Gaussian vs Lognormal with AIC, dispersion, test RMSE, test MAE. IG's astronomical numbers tell their own story.
+
+### Rating plan
+
+![Rating plan](screenshots/06_rating_plan.png)
+
+Baseline frequency, baseline severity, baseline pure premium (€45.9/year), and the full relativity tables. This is the deployed output — the lookup table an underwriter would use.
+
+The dashboard also includes A vs E validation, Gini / lift, and sample policy quotes under the "Final" nav.
+
+## Project structure
+
+```
+motor-glm-pricing/
+├── R scripts/
+│   ├── 01_data_setup.R
+│   ├── 02_univariate_eda.R
+│   ├── 03_bivariate_eda.R
+│   ├── 04_feature_engineering.R
+│   ├── 05_basic_glm.R
+│   ├── 06_feature_selection.R
+│   ├── 08_final_frequency_glm.R
+│   ├── 09_severity_glm.R
+│   ├── 10_pure_premium.R
+│   └── 11_rating_plan.R
+├── dashboard/
+│   └── app.R
+├── outputs/          (generated by the scripts — .rds files)
+├── screenshots/      (dashboard captures used in this README)
+└── README.md
+```
+
+## How to run
+
+Requires R ≥ 4.1. Packages: `shiny`, `bslib`, `DT`, `glmnet`, `MASS`, `dplyr` (and `statmod` if you want the Tweedie comparison).
+
+1. Clone this repo.
+2. Open R / RStudio and set the working directory to the repo root.
+3. Run the scripts in order: `source("R scripts/01_data_setup.R")`, then `02_...` through `11_...`. Each saves its output to `outputs/`.
+4. Open `dashboard/app.R` and click **Run App**.
+
+The dashboard reads the `.rds` files in `outputs/`, so the scripts need to have run first.
+
+## "What I'd do next" 
+
+- **Band VehAge.** Univariate EDA showed a clear hump at 6–10 years (riskiest) with new cars AND very old cars both safer. I kept VehAge continuous as a compromise — banding would capture the hump more honestly. Consistent treatment with DrivAge too.
+- **More claim data for calibration.** With ~2,000 claims across the dataset, decile-level A/E is inherently noisy. A real production model trains on multiple years.
+- **Try a GBM as a Gini ceiling check.** Not for the rating plan itself (explainability matters for deployment), but as a challenger to see what the GLM is leaving on the table.
+- **Formal credibility weighting** for the top decile, rather than just the post-fit isotonic adjustment.
+
+## About me
+
+Rishita Agarwal — near-qualified Indian actuary. 11 exams cleared, SP8 cleared, SP7 / SA3 results 10 Dec 2026. Open to GI pricing and reserving roles.
+
+- LinkedIn: [in/rishita-a-agarwal](https://www.linkedin.com/in/rishita-a-agarwal)
